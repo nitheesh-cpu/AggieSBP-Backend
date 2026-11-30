@@ -16,6 +16,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from pipelines.professors import upsert_reviews_and_summaries as runner
+from pipelines.professors.scrapers import TeacherNotFound
 
 URL = os.environ.get("FETCH_ONLY_TEST_DATABASE_URL")
 
@@ -71,6 +72,7 @@ class FetchOnlyTests(unittest.TestCase):
         fetch_errors=(),
         percent=10.0,
         discovery=None,
+        gone=(),
     ):
         session = FakeSession(professors, stored, summaries)
         pipeline = Mock()
@@ -93,7 +95,7 @@ class FetchOnlyTests(unittest.TestCase):
             "fetch": patch.object(
                 runner,
                 "get_new_reviews_for_professor",
-                side_effect=self.fetcher(new, fetch_errors),
+                side_effect=self.fetcher(new, fetch_errors, gone),
             ),
             "upsert": patch.object(runner, "batch_upsert_reviews"),
             "available": patch.object(
@@ -116,10 +118,12 @@ class FetchOnlyTests(unittest.TestCase):
         return result, mocks
 
     @staticmethod
-    def fetcher(new, errors):
+    def fetcher(new, errors, gone=()):
         def fetch(professor_id, _existing):
             if professor_id in errors:
                 raise RuntimeError("rmp down")
+            if professor_id in gone:
+                raise TeacherNotFound(professor_id)
             return professor_id, new.get(professor_id, [])
 
         return fetch
@@ -271,6 +275,25 @@ class FetchOnlyTests(unittest.TestCase):
         self.assertEqual(len(result["errors"]), 1)
         self.assertEqual(result["reviews_added"], 2)
         self.assertEqual(set(self.queued(m)), {"good"})
+
+    def test_profile_gone_from_rmp_is_counted_not_an_error(self):
+        result, m = self.run_fetch(
+            ["gone", "good"],
+            reviews_for("good", 10),
+            {"good": 10},
+            {"good": [review("good", f"n{i}") for i in range(2)]},
+            gone={"gone"},
+        )
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["profiles_not_on_rmp"], 1)
+        self.assertEqual(result["reviews_added"], 2)
+
+    def test_errors_are_listed_at_the_end(self):
+        with patch("builtins.print") as printed:
+            self.run_fetch(["bad"], [], {}, {}, fetch_errors={"bad"})
+        lines = [str(call.args[0]) for call in printed.call_args_list if call.args]
+        self.assertIn("Errors:", lines)
+        self.assertTrue(any("Review fetch failed for bad" in line for line in lines[lines.index("Errors:"):]))
 
     def test_main_exits_nonzero_on_errors(self):
         with patch.object(

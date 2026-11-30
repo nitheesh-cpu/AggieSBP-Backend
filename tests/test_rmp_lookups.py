@@ -186,6 +186,41 @@ class TeacherExistsTests(unittest.TestCase):
         self.assertIsNone(teacher_exists(c, "T1"))
 
 
+class NewReviewsMissingTeacherTests(unittest.TestCase):
+    """get_new_reviews tells a removed profile apart from a failed request."""
+
+    def collector(self, body):
+        from pipelines.professors.scrapers import RMPReviewCollector
+
+        c = RMPReviewCollector.__new__(RMPReviewCollector)  # no network in __init__
+        c.headers, c.cookies = {}, {}
+        c.session = Mock()
+        c.session.post.return_value = resp(body)
+        return c
+
+    def test_node_null_is_teacher_not_found(self):
+        from pipelines.professors.scrapers import TeacherNotFound
+
+        with self.assertRaises(TeacherNotFound):
+            self.collector({"data": {"node": None}}).get_new_reviews("T1", [])
+
+    def test_failed_requests_are_not_teacher_not_found(self):
+        from pipelines.professors.scrapers import TeacherNotFound
+
+        for body in (
+            {"errors": [{"message": "x"}], "data": {"node": None}},
+            {"data": None},
+            {"data": {}},
+        ):
+            with self.subTest(body=repr(body)):
+                with self.assertRaises(ValueError) as ctx:
+                    self.collector(body).get_new_reviews("T1", [])
+                self.assertNotIsInstance(ctx.exception, TeacherNotFound)
+
+    def test_teacher_without_reviews_is_not_an_error(self):
+        self.assertEqual(self.collector(ratings_page([], 0)).get_new_reviews("T1", []), [])
+
+
 class DeletedReviewIdsTests(unittest.TestCase):
     def test_multi_page_success(self):
         c = collector_with(
