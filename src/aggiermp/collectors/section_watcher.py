@@ -55,6 +55,7 @@ if str(src_dir) not in sys.path:
 env_path = project_root / ".env"
 load_dotenv(dotenv_path=env_path)
 
+import requests
 from pywebpush import WebPushException, webpush
 from sqlalchemy import text
 
@@ -75,6 +76,22 @@ logger = logging.getLogger("section_watcher")
 VAPID_PRIVATE_KEY: str = os.getenv("VAPID_PRIVATE_KEY", "")
 VAPID_CONTACT: str = os.getenv("VAPID_CONTACT_EMAIL", "mailto:support@AggieSBP.com")
 MAX_PUSH_WORKERS: int = 20  # concurrent push threads
+
+# The sections table is only refreshed by pipelines/sections/upsert.py (every
+# 15 minutes), so reading it alone makes alerts up to 15 minutes late. Each run
+# therefore asks Howdy for the current seat status of the watched sections
+# first. Howdy has no public per-section seat lookup (course-section-details
+# has no seat fields; the seat endpoints need a token): one request returns the
+# whole term, about 32 MB of JSON but about 1 MB gzipped (requests asks for
+# gzip by default). That is one download per watched term per run.
+# Set SECTION_WATCHER_LIVE_REFRESH=0 to go back to reading the table only.
+LIVE_REFRESH_ENABLED: bool = os.getenv(
+    "SECTION_WATCHER_LIVE_REFRESH", "1"
+).strip().lower() not in ("0", "false", "no", "off")
+HOWDY_SECTIONS_URL = "https://howdyportal.tamu.edu/api/course-sections"
+LIVE_CONNECT_TIMEOUT_S = 5
+LIVE_READ_TIMEOUT_S = 20  # a run must finish well inside the 1-minute cron
+MAX_LIVE_TERMS = 3  # newest terms only; old watches linger 30 days after a term
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +163,77 @@ _WATCH_QUERY = text("""
     LEFT JOIN terms term ON term.term_code = s.term_code
     WHERE uts.status = 'active'
 """)
+
+
+# ---------------------------------------------------------------------------
+# Live seat status from Howdy
+# ---------------------------------------------------------------------------
+def _fetch_live_open_status(term_code: str, crns: Any) -> Dict[str, bool]:
+    """Return {crn: is_open} for the wanted CRNs of one term, straight from Howdy."""
+    response = requests.post(
+        HOWDY_SECTIONS_URL,
+        json={"termCode": term_code},
+        timeout=(LIVE_CONNECT_TIMEOUT_S, LIVE_READ_TIMEOUT_S),
+    )
+    response.raise_for_status()
+    wanted = set(crns)
+    status: Dict[str, bool] = {}
+    for item in response.json():
+        if not isinstance(item, dict):
+            continue
+        crn = str(item.get("SWV_CLASS_SEARCH_CRN") or "")
+        if crn in wanted:
+            status[crn] = item.get("STUSEAT_OPEN") == "Y"
+    return status
+
+
+_UPDATE_IS_OPEN_SQL = text("UPDATE sections SET is_open = :is_open WHERE id = :id")
+
+
+def _refresh_live_status(db: Any, rows: List[Any], fetcher: Any = None) -> int:
+    """Copy fresh Howdy open/closed status of the watched sections into `sections`.
+
+    Best effort: a Howdy failure for a term is logged and that term keeps the
+    table's value, so the watcher never gets worse than before. Only sections
+    whose status changed are written. Returns the number of sections updated.
+    """
+    fetch = fetcher or _fetch_live_open_status
+    current: Dict[tuple, bool] = {}
+    wanted: Dict[str, set] = {}
+    for r in rows:
+        term, crn = str(r.term_code), str(r.crn)
+        current[(term, crn)] = bool(r.is_open)
+        wanted.setdefault(term, set()).add(crn)
+
+    changes: Dict[str, Dict[str, Any]] = {}
+    for term in sorted(wanted, reverse=True)[:MAX_LIVE_TERMS]:
+        try:
+            live = fetch(term, wanted[term])
+        except Exception as exc:
+            logger.warning(
+                "Live Howdy fetch failed for term %s, using table values: %s",
+                term, _short_error(exc),
+            )
+            continue
+        for crn, is_open in live.items():
+            if current.get((term, crn)) is not None and current[(term, crn)] != is_open:
+                section_id = f"{term}_{crn}"
+                changes[section_id] = {"id": section_id, "is_open": is_open}
+
+    if not changes:
+        return 0
+    try:
+        db.execute(_UPDATE_IS_OPEN_SQL, list(changes.values()))
+        db.commit()
+    except Exception as exc:
+        logger.warning("Could not store live seat status: %s", _short_error(exc))
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return 0
+    logger.info("Live Howdy status changed for %d section(s).", len(changes))
+    return len(changes)
 
 
 # ---------------------------------------------------------------------------
@@ -337,6 +425,7 @@ def run_watcher() -> Dict[str, Any]:
             "failed": int,           # any other error
             "no_subscription": int,  # newly-open watches whose user has no device
             "logged": int,           # rows written to push_notifications
+            "live_updated": int,     # sections whose open status Howdy changed
             "elapsed_s": float,
         }
     """
@@ -367,6 +456,14 @@ def run_watcher() -> Dict[str, Any]:
         # ── 1. Fetch all active watches with section status ──────────────
         rows = db.execute(_WATCH_QUERY).fetchall()
         logger.info("Fetched %d active watch row(s).", len(rows))
+
+        # ── 1b. Replace the table's up-to-15-minute-old open/closed status
+        #        with Howdy's current one, then re-read the watches. ───────
+        live_updated = 0
+        if LIVE_REFRESH_ENABLED and rows:
+            live_updated = _refresh_live_status(db, rows)
+            if live_updated:
+                rows = db.execute(_WATCH_QUERY).fetchall()
 
         # ── 2. Filter: section is open AND we haven't notified for this
         #              open event yet (last_notified_open_at is null OR
@@ -417,6 +514,7 @@ def run_watcher() -> Dict[str, Any]:
                 "failed": 0,
                 "no_subscription": 0,
                 "logged": 0,
+                "live_updated": live_updated,
                 "elapsed_s": round(elapsed, 3),
             }
 
@@ -535,6 +633,7 @@ def run_watcher() -> Dict[str, Any]:
             "failed": counts[STATUS_FAILED],
             "no_subscription": no_subscription,
             "logged": logged,
+            "live_updated": live_updated,
             "elapsed_s": round(elapsed, 3),
         }
 

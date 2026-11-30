@@ -117,6 +117,7 @@ class FakeDB:
 class WatcherPushLogTests(unittest.TestCase):
     def run_watcher(self, db, sender=fake_webpush):
         with patch.object(sw, "VAPID_PRIVATE_KEY", "test-key"), \
+             patch.object(sw, "LIVE_REFRESH_ENABLED", False), \
              patch.object(sw, "_get_session", return_value=db), \
              patch.object(sw, "webpush", side_effect=sender) as push:
             summary = sw.run_watcher()
@@ -279,6 +280,89 @@ class SendPushClassificationTests(unittest.TestCase):
         with patch.object(sw, "webpush", side_effect=RuntimeError("x" * 5000)):
             result = sw._send_push(sub_row("u", SENT_EP), "{}")
         self.assertLessEqual(len(result.error), 300)
+
+
+class LiveRefreshTests(unittest.TestCase):
+    """The watcher asks Howdy for current seat status instead of trusting the table."""
+
+    def test_only_changed_sections_are_written(self):
+        rows = [
+            watch_row("t1", "u1"),                      # table: open, Howdy: closed
+            watch_row("t2", "u2", is_open=False, section_number="502"),
+        ]
+        rows[1].crn = "22222"
+        db = FakeDB(rows, [])
+        calls = []
+
+        def fetcher(term, crns):
+            calls.append((term, set(crns)))
+            return {"12345": False, "22222": False}  # second one unchanged
+
+        updated = sw._refresh_live_status(db, rows, fetcher)
+
+        self.assertEqual(updated, 1)
+        self.assertEqual(calls, [("202631", {"12345", "22222"})])
+        writes = db.statements("UPDATE sections SET is_open")
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0][1], [{"id": "202631_12345", "is_open": False}])
+        self.assertEqual(db.commits, 1)
+
+    def test_howdy_failure_keeps_table_values(self):
+        rows = [watch_row("t1", "u1", is_open=False)]
+        db = FakeDB(rows, [])
+
+        def fetcher(term, crns):
+            raise requests.exceptions.ReadTimeout("slow")
+
+        with self.assertLogs("section_watcher", level="WARNING"):
+            updated = sw._refresh_live_status(db, rows, fetcher)
+
+        self.assertEqual(updated, 0)
+        self.assertEqual(db.statements("UPDATE sections SET is_open"), [])
+
+    def test_run_watcher_notifies_from_live_status(self):
+        # The table says closed (stale); Howdy says open: the watch must fire.
+        stale = watch_row("t1", "u1", is_open=False)
+        fresh = watch_row("t1", "u1", is_open=True)
+        db = FakeDB([stale], [sub_row("u1", SENT_EP)])
+        queries = []
+
+        original = db.execute
+
+        def execute(stmt, params=None):
+            sql = " ".join(str(stmt).split())
+            if "FROM user_tracked_sections uts" in sql:
+                queries.append(sql)
+                # first read is stale, the re-read after the live update is fresh
+                db.watches = [stale] if len(queries) == 1 else [fresh]
+            return original(stmt, params)
+
+        db.execute = execute
+
+        with patch.object(sw, "VAPID_PRIVATE_KEY", "test-key"), \
+             patch.object(sw, "LIVE_REFRESH_ENABLED", True), \
+             patch.object(sw, "_get_session", return_value=db), \
+             patch.object(sw, "_fetch_live_open_status", return_value={"12345": True}), \
+             patch.object(sw, "webpush", side_effect=fake_webpush):
+            summary = sw.run_watcher()
+
+        self.assertEqual(summary["live_updated"], 1)
+        self.assertEqual(summary["newly_open"], 1)
+        self.assertEqual(summary["sent"], 1)
+
+    def test_fetch_parses_only_wanted_crns(self):
+        payload = [
+            {"SWV_CLASS_SEARCH_CRN": "12345", "STUSEAT_OPEN": "Y"},
+            {"SWV_CLASS_SEARCH_CRN": "99999", "STUSEAT_OPEN": "Y"},
+            {"SWV_CLASS_SEARCH_CRN": "55555", "STUSEAT_OPEN": "N"},
+        ]
+        res = requests.Response()
+        res.status_code = 200
+        res.json = lambda: payload  # type: ignore[method-assign]
+        with patch.object(sw.requests, "post", return_value=res) as post:
+            status = sw._fetch_live_open_status("202631", {"12345", "55555"})
+        self.assertEqual(status, {"12345": True, "55555": False})
+        self.assertEqual(post.call_args.kwargs["json"], {"termCode": "202631"})
 
 
 if __name__ == "__main__":
