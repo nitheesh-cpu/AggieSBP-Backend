@@ -273,3 +273,17 @@ Format: **Looks like** / **Actually** / **If you change it** / **Where** / **Fix
 **Actually:** `plan_profile_merges` picks the canonical entry by review count (then course count, then older RMP id) and runs over raw professors, ignoring confirmed merges. When counts change after a merge was confirmed, it names the other entry as canonical. `propose` only checked the alias id, so the reverse pair was stored as 'proposed' and could never be confirmed (it would chain, see `chain_problem`). The live merge was fine; only the queue was stuck.
 **If you change it:** `propose` skips a pair stored in either direction, and any merge `chain_problem` would refuse against confirmed merges. Do not re-canonicalise confirmed merges automatically (D-018); a human flips one by rejecting and re-proposing. Stuck rows created before this fix are cleared by rejecting them in `/admin`.
 **Where:** `core/professor_merges.py` (`skip_proposal`, `propose`), tests in `tests/test_professor_merge.py` (`ProposeTests`).
+
+### G-045: A profile RMP removed is not a review-fetch error (2026-11-29)
+**Looks like:** the nightly `--fetch-only` run failed in Cronitor with "17 errors" and "17 profiles missing on RMP", and nothing said what the errors were.
+**Actually:**
+- **Why they were fetched:** a profile gone from its school listing has no remote count, and `needs_review_fetch` fetches on `None`.
+- **Why the fetch failed:** RMP answers `{"data": {"node": null}}`, and `get_new_reviews` crashed on it. Each gone profile added one error every night, and any error exits 1.
+- **The fix, in three parts:**
+  - the removal watch returns `missing_ids`, and the fetch skips them;
+  - `get_new_reviews` raises `TeacherNotFound` on a null node, which is counted as `profiles_not_on_rmp`, not as an error;
+  - the run now lists every error after its summary line (some were only counted before).
+
+The profiles still show as missing every night until `--apply-removals` hides them (D-049).
+**If you change it:** a null node with GraphQL `errors`, `data: null` or no `node` key is a failed request and stays an error, matching `review_sync.teacher_exists`. Don't turn failed requests into "gone".
+**Where:** `pipelines/professors/scrapers.py` (`TeacherNotFound`, `get_new_reviews`), `pipelines/professors/upsert_reviews_and_summaries.py` (fetch loop, summary), `pipelines/professors/rmp_removals.py` (`missing_ids`). Tests: `test_fetch_only.py`, `test_rmp_lookups.py`, `test_rmp_removals.py`.

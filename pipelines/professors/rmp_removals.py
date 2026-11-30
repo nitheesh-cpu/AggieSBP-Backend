@@ -95,8 +95,9 @@ def check_removed_profiles(
 
     ``listings`` is {school_id: {teacher_id: rating_count}} for schools whose
     listing completed. Commits per professor. Returns counts, ``errors``,
-    ``affected_ids`` (ids whose caches need clearing) and ``hidden_ids``
-    (every id hidden by this run, whole merge groups).
+    ``affected_ids`` (ids whose caches need clearing), ``hidden_ids``
+    (every id hidden by this run, whole merge groups) and ``missing_ids``
+    (confirmed missing on RMP this run).
     """
     from pipelines.professors import review_sync
 
@@ -109,6 +110,8 @@ def check_removed_profiles(
         "errors": [],
         "affected_ids": set(),
         "hidden_ids": set(),
+        # Confirmed missing on RMP this run; the review fetch skips them.
+        "missing_ids": set(),
     }
     if not listings:
         return result
@@ -245,6 +248,7 @@ def check_removed_profiles(
                     delete_row(pid)
                     continue
                 result["profiles_missing"] += 1
+                result["missing_ids"].add(pid)
                 row = rows.get(pid)
                 if row is None:
                     rows[pid] = {"misses": 1, "last": today, "action": None}

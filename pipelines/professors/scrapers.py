@@ -19,6 +19,10 @@ from aggiermp.models.schema import Professor, Review, University
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+class TeacherNotFound(Exception):
+    """RMP answered ``node: null`` for a teacher id: the profile is gone."""
+
+
 class RMPReviewCollector:
     """Collects reviews from Rate My Professor for Texas A&M professors"""
 
@@ -368,24 +372,30 @@ class RMPReviewCollector:
             },
         )
 
+        body = response.json()
+        payload = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(payload, dict) or payload.get("node") is None:
+            # A removed profile comes back as {"data": {"node": null}} with no
+            # errors, the same signal review_sync.teacher_exists uses. Anything
+            # else without a node is a failed request, not a missing teacher.
+            if isinstance(payload, dict) and "node" in payload and not body.get("errors"):
+                raise TeacherNotFound(professor_id)
+            raise ValueError(f"RMP ratings query failed for {professor_id}")
         data = (
-            response.json()
-            .get("data", {})
+            body.get("data", {})
             .get("node", {})
             .get("ratings", {})
             .get("edges", [])
         )
         more_data = (
-            response.json()
-            .get("data", {})
+            body.get("data", {})
             .get("node", {})
             .get("ratings", {})
             .get("pageInfo", {})
             .get("hasNextPage", False)
         )
         cursor = (
-            response.json()
-            .get("data", {})
+            body.get("data", {})
             .get("node", {})
             .get("ratings", {})
             .get("pageInfo", {})

@@ -57,7 +57,7 @@ from aggiermp.database.base import (
     get_session,
     upsert_reviews,
 )
-from pipelines.professors.scrapers import RMPReviewCollector
+from pipelines.professors.scrapers import RMPReviewCollector, TeacherNotFound
 from pipelines.professors.hierarchical_summarization import (
     HierarchicalSummarizationPipeline,
 )
@@ -220,6 +220,8 @@ def get_new_reviews_for_professor(
         new_reviews = collector.get_new_reviews(professor_id, list(existing_review_ids))
 
         return (professor_id, new_reviews)
+    except TeacherNotFound:
+        raise  # not a failure: the profile is gone from RMP (the removal watch handles it)
     except Exception as e:
         raise RuntimeError(f"Review fetch failed for {professor_id}") from e
     finally:
@@ -921,6 +923,9 @@ def fetch_reviews_and_queue_rebuilds(
         "profiles_content_deleted": 0,
         "profiles_restored": 0,
         "reviews_removed": 0,
+        # Fetched, but RMP says the profile is gone. Not an error: the removal
+        # watch records and (with --apply-removals) hides these (G-045).
+        "profiles_not_on_rmp": 0,
         "errors": [],
     }
     full_run = professor_ids is None
@@ -1019,6 +1024,7 @@ def fetch_reviews_and_queue_rebuilds(
         )
 
         print("Checking rating counts by school...", flush=True)
+        missing_now: Set[str] = set()
         if full_run:
             listings = review_sync.fetch_school_listings(session, professor_ids)
             remote_counts = {
@@ -1041,6 +1047,8 @@ def fetch_reviews_and_queue_rebuilds(
                 ):
                     results[key] = removal.get(key, 0)
                 results["errors"].extend(removal.get("errors", []))
+                # Confirmed gone this run: fetching their reviews can only fail.
+                missing_now = set(removal.get("missing_ids", ()))
                 changed_professor_ids.update(removal.get("affected_ids", ()))
                 newly_hidden = set(removal.get("hidden_ids", ()))
                 if newly_hidden:
@@ -1054,7 +1062,8 @@ def fetch_reviews_and_queue_rebuilds(
         to_fetch = [
             pid
             for pid in professor_ids
-            if needs_review_fetch(len(existing.get(pid, set())), remote_counts.get(pid))
+            if pid not in missing_now
+            and needs_review_fetch(len(existing.get(pid, set())), remote_counts.get(pid))
         ]
         print(f"Reviews: {len(to_fetch)} professors to fetch", flush=True)
 
@@ -1071,6 +1080,10 @@ def fetch_reviews_and_queue_rebuilds(
                 for future in as_completed(futures):
                     try:
                         _, fetched = future.result()
+                    except TeacherNotFound:
+                        results["profiles_not_on_rmp"] += 1
+                        print(f"  Not on RMP any more: {futures[future]}", flush=True)
+                        continue
                     except Exception as exc:
                         results["errors"].append(
                             f"Review fetch failed for {futures[future]}: {exc}"
@@ -1187,9 +1200,17 @@ def fetch_reviews_and_queue_rebuilds(
             f"{results['profiles_content_deleted']} content deleted, "
             f"{results['profiles_restored']} restored, "
             f"{results['reviews_removed']} reviews removed, "
+            f"{results['profiles_not_on_rmp']} not on RMP when fetched, "
             f"{len(results['errors'])} errors",
             flush=True,
         )
+        # Some errors are only counted above; list them so a failed run says why.
+        if results["errors"]:
+            print("Errors:", flush=True)
+            for message in results["errors"][:50]:
+                print(f"  {message}", flush=True)
+            if len(results["errors"]) > 50:
+                print(f"  ... and {len(results['errors']) - 50} more", flush=True)
         return results
     except Exception as exc:
         print(f"\n[ERROR] Fetch-only failed: {exc}")

@@ -151,6 +151,7 @@ class RemovalWatchTests(unittest.TestCase):
             res = check(db, {"S": listing("a", "b")}, env)
         self.assertEqual(db.rows["gone"]["misses"], 1)
         self.assertEqual(res["profiles_missing"], 1)
+        self.assertEqual(res["missing_ids"], {"gone"})
         env.hide.assert_not_called()
 
     def test_miss_counts_once_per_day(self):
@@ -427,6 +428,15 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(r.res["profiles_hidden"], 1)
         self.assertEqual(r.res["errors"], ["boom"])
         self.assertIn("q", r.inv.call_args.args[0])
+
+    def test_confirmed_missing_profiles_are_not_fetched(self):
+        # q is gone from the listing, so it has no remote count; before this
+        # it was fetched every night and the null answer counted as an error.
+        r = self.run_full(
+            [], {"S": {"p": 3}}, check_result={"profiles_missing": 1, "missing_ids": {"q"}}
+        )
+        self.assertEqual(r.fetched, ["p"])
+        self.assertEqual(r.res["errors"], [])
 
     def test_review_deletion_with_apply(self):
         stored = reviews_for("p", 4)
