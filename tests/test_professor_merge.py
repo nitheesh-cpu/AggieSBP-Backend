@@ -299,5 +299,44 @@ class AliasSyncTests(unittest.TestCase):
         db.rollback.assert_not_called()
 
 
+class ProposeTests(unittest.TestCase):
+    def run_propose(self, stored, merges):
+        from aggiermp.core import professor_merges as pm
+
+        rows = {
+            alias: SimpleNamespace(alias_id=alias, canonical_id=canonical, status=status)
+            for alias, canonical, status in stored
+        }
+        db = MagicMock()
+        with patch.object(pm, "stored_aliases", return_value=rows):
+            added = pm.propose(db, merges)
+        inserted = [call.args[1]["alias"] for call in db.execute.call_args_list]
+        return added, inserted
+
+    def test_new_merge_is_stored(self):
+        merge = SimpleNamespace(alias_id="b", canonical_id="a", evidence="e")
+        self.assertEqual(self.run_propose([], [merge]), (1, ["b"]))
+
+    def test_reverse_of_a_confirmed_merge_is_not_proposed(self):
+        # a was merged into b; review counts changed and the planner now
+        # names a as the alias of b. Confirming that would chain.
+        merge = SimpleNamespace(alias_id="b", canonical_id="a", evidence="e")
+        self.assertEqual(self.run_propose([("a", "b", "confirmed")], [merge]), (0, []))
+
+    def test_reverse_of_a_rejected_or_proposed_merge_is_not_proposed(self):
+        merge = SimpleNamespace(alias_id="b", canonical_id="a", evidence="e")
+        for status in ("rejected", "proposed"):
+            self.assertEqual(self.run_propose([("a", "b", status)], [merge]), (0, []))
+
+    def test_merge_that_would_chain_is_not_proposed(self):
+        # b is already shown under a, so a cannot also be shown under c.
+        merge = SimpleNamespace(alias_id="a", canonical_id="c", evidence="e")
+        self.assertEqual(self.run_propose([("b", "a", "confirmed")], [merge]), (0, []))
+
+    def test_stored_alias_is_not_proposed_again(self):
+        merge = SimpleNamespace(alias_id="b", canonical_id="a", evidence="e")
+        self.assertEqual(self.run_propose([("b", "a", "rejected")], [merge]), (0, []))
+
+
 if __name__ == "__main__":
     unittest.main()

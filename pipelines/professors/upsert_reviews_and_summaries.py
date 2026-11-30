@@ -9,6 +9,8 @@ This script:
 
 With --fetch-only, steps 3-4 are replaced by queueing professors in
 admin_summary_rebuilds so the admin worker rebuilds them later (no AI calls).
+A full --fetch-only run first imports professors new on RMP (see
+upsert_professors.py), so new profiles get reviews and summaries too.
 
 Optimized for processing thousands of professors efficiently.
 """
@@ -55,7 +57,7 @@ from aggiermp.database.base import (
     get_session,
     upsert_reviews,
 )
-from pipelines.professors.scrapers import RMPReviewCollector
+from pipelines.professors.scrapers import RMPReviewCollector, TeacherNotFound
 from pipelines.professors.hierarchical_summarization import (
     HierarchicalSummarizationPipeline,
 )
@@ -63,7 +65,9 @@ from pipelines.professors.hierarchical_summarization.ai_clients import (
     TamuAIQuotaExceeded,
 )
 from pipelines.professors.upsert import upsert_professor_summary
+from pipelines.professors import review_sync
 from pipelines.professors.review_sync import fetch_rating_counts, needs_review_fetch
+from aggiermp.core.hidden_professors import hidden_professor_ids
 from aggiermp.core.name_matching import parse_person_name, professor_names_match
 from aggiermp.core.professor_identity import load_aliases
 from aggiermp.core.summary_lock import serialized_summary_run
@@ -216,6 +220,8 @@ def get_new_reviews_for_professor(
         new_reviews = collector.get_new_reviews(professor_id, list(existing_review_ids))
 
         return (professor_id, new_reviews)
+    except TeacherNotFound:
+        raise  # not a failure: the profile is gone from RMP (the removal watch handles it)
     except Exception as e:
         raise RuntimeError(f"Review fetch failed for {professor_id}") from e
     finally:
@@ -245,6 +251,15 @@ def batch_upsert_reviews(session: Any, reviews_batch: List[Any]) -> None:
     if not reviews_batch:
         return
     upsert_reviews(session, reviews_batch)
+
+
+def without_hidden(
+    items: List[Any], hidden_ids: Set[str], key=lambda item: item
+) -> List[Any]:
+    """Drop entries whose professor id is hidden (takedown requests)."""
+    if not hidden_ids:
+        return list(items)
+    return [item for item in items if key(item) not in hidden_ids]
 
 
 @serialized_summary_run
@@ -338,6 +353,12 @@ def upsert_reviews_and_summaries(
         remaining_professors = [
             pid for pid in professor_ids if pid not in processed_professors
         ]
+        # Hidden professors get no review fetch, no review insert, no summary.
+        hidden_ids = hidden_professor_ids(session)
+        visible_professors = without_hidden(remaining_professors, hidden_ids)
+        hidden_skipped = len(remaining_professors) - len(visible_professors)
+        remaining_professors = visible_professors
+        print(f"Hidden professors skipped: {hidden_skipped}")
         # Use actual stored rows, not potentially stale remote rating counts.
         all_existing_reviews = session.query(ReviewDB.professor_id, ReviewDB.id).all()
         professor_existing_reviews: Dict[str, Set[str]] = {}
@@ -387,6 +408,7 @@ def upsert_reviews_and_summaries(
             "reviews_added": 0,
             "summaries_generated": 0,
             "professors_skipped": empty_professors,
+            "hidden_skipped": hidden_skipped,
             "quota_exhausted": False,
             "tamu_requests": 0,
             "claims_accepted": 0,
@@ -472,6 +494,9 @@ def upsert_reviews_and_summaries(
             all_new_reviews = []
             for prof_id, reviews in new_reviews_dict.items():
                 all_new_reviews.extend(reviews)
+            all_new_reviews = without_hidden(
+                all_new_reviews, hidden_ids, lambda review: review.professor_id
+            )
 
             if all_new_reviews:
                 print(f"{len(all_new_reviews)} new", flush=True)
@@ -523,6 +548,7 @@ def upsert_reviews_and_summaries(
                 try:
                     # Get all reviews for this professor
                     # A merged professor's reviews come from every merged entry.
+                    # filter_by for one member keeps test mocks valid (docs/context/gotchas.md G-004).
                     member_ids = [professor_id] + merged_members.get(professor_id, [])
                     review_query = session.query(ReviewDB)
                     all_reviews = (
@@ -846,6 +872,10 @@ def queue_summary_rebuilds(session: Any, plan: List[Tuple[str, str, bool]]) -> i
     return len(plan)
 
 
+def review_sync_collector() -> Any:
+    return RMPReviewCollector()
+
+
 def fetch_reviews_and_queue_rebuilds(
     professor_ids: List[str] | None = None,
     session: Any = None,
@@ -854,14 +884,23 @@ def fetch_reviews_and_queue_rebuilds(
     min_new_review_percent: float = 10.0,
     dry_run: bool = False,
     invalidate_cache: bool = True,
+    discover_professors: bool = True,
+    apply_removals: bool = False,
 ) -> Dict[str, Any]:
     """Nightly mode: store new RMP reviews and queue summary rebuilds.
+
+    For a full run (no ``professor_ids``), professors new on RMP at each
+    campus are imported first. Without that, a profile created after the
+    last manual upsert_professors.py run (Allison Goetz, RMP 5108901) never
+    reached the professors table, so no course page could show it.
 
     No AI provider is created or called. Reviews are fetched for professors
     whose RMP rating count changed (as in the full pipeline), stored, their
     caches cleared, and professors whose reviews would trigger a summary under
     the usual threshold are added to admin_summary_rebuilds for the admin
-    worker. It is deliberately not wrapped in serialized_summary_run: it never
+    worker. On a full run it also watches for profiles and reviews RMP removed
+    (rmp_removals.py): misses are always recorded, but nothing is hidden or
+    deleted unless ``apply_removals`` is set. It is deliberately not wrapped in serialized_summary_run: it never
     generates summaries, review inserts are idempotent, and the queue write
     happens after the reviews are committed, so a worker that sees a bumped
     revision also sees the reviews. It need not wait for a summary run.
@@ -877,12 +916,44 @@ def fetch_reviews_and_queue_rebuilds(
         "professors_fetched": 0,
         "reviews_added": 0,
         "professors_queued": 0,
+        "professors_added": 0,
         "queue_unavailable": False,
+        "profiles_missing": 0,
+        "profiles_hidden": 0,
+        "profiles_content_deleted": 0,
+        "profiles_restored": 0,
+        "reviews_removed": 0,
+        # Fetched, but RMP says the profile is gone. Not an error: the removal
+        # watch records and (with --apply-removals) hides these (G-045).
+        "profiles_not_on_rmp": 0,
         "errors": [],
     }
+    full_run = professor_ids is None
     try:
+        if professor_ids is None and discover_professors:
+            if dry_run:
+                print("Dry run: not importing professors new on RMP", flush=True)
+            else:
+                from pipelines.professors.campuses import get_university_ids
+                from pipelines.professors.upsert_professors import upsert_all_professors
+
+                for university_id in get_university_ids(None):
+                    imported = upsert_all_professors(university_id, session)
+                    if "error" in imported:
+                        # Review fetching for known professors still runs.
+                        results["errors"].append(
+                            f"Professor import failed for {university_id}: {imported['error']}"
+                        )
+                    results["professors_added"] += imported.get("new", 0)
         if professor_ids is None:
             professor_ids = [prof.id for prof in session.query(ProfessorDB).all()]
+        # Hidden professors are not fetched, stored or queued. Their professors
+        # row still updates in the import above.
+        hidden_ids = hidden_professor_ids(session)
+        visible_ids = without_hidden(professor_ids, hidden_ids)
+        results["hidden_skipped"] = len(professor_ids) - len(visible_ids)
+        professor_ids = visible_ids
+        print(f"Hidden professors skipped: {results['hidden_skipped']}", flush=True)
         results["professors_checked"] = len(professor_ids)
 
         aliases = load_aliases(session)
@@ -926,6 +997,7 @@ def fetch_reviews_and_queue_rebuilds(
             )
 
         def queue(plan: List[Tuple[str, str, bool]]) -> None:
+            plan = without_hidden(plan, hidden_ids, lambda row: row[0])
             if not plan or not queue_ok:
                 return
             if dry_run:
@@ -952,11 +1024,46 @@ def fetch_reviews_and_queue_rebuilds(
         )
 
         print("Checking rating counts by school...", flush=True)
-        remote_counts = fetch_rating_counts(session, professor_ids)
+        missing_now: Set[str] = set()
+        if full_run:
+            listings = review_sync.fetch_school_listings(session, professor_ids)
+            remote_counts = {
+                tid: count
+                for listing in listings.values()
+                for tid, count in listing.items()
+                if type(count) is int
+            }
+            if listings:
+                from pipelines.professors import rmp_removals
+
+                removal = rmp_removals.check_removed_profiles(
+                    session, listings, apply=apply_removals, dry_run=dry_run
+                )
+                for key in (
+                    "profiles_missing",
+                    "profiles_hidden",
+                    "profiles_content_deleted",
+                    "profiles_restored",
+                ):
+                    results[key] = removal.get(key, 0)
+                results["errors"].extend(removal.get("errors", []))
+                # Confirmed gone this run: fetching their reviews can only fail.
+                missing_now = set(removal.get("missing_ids", ()))
+                changed_professor_ids.update(removal.get("affected_ids", ()))
+                newly_hidden = set(removal.get("hidden_ids", ()))
+                if newly_hidden:
+                    hidden_ids = set(hidden_ids) | newly_hidden
+                    professor_ids = without_hidden(professor_ids, hidden_ids)
+                    results["professors_checked"] = len(professor_ids)
+                    for pid in newly_hidden:
+                        existing.pop(pid, None)
+        else:
+            remote_counts = fetch_rating_counts(session, professor_ids)
         to_fetch = [
             pid
             for pid in professor_ids
-            if needs_review_fetch(len(existing.get(pid, set())), remote_counts.get(pid))
+            if pid not in missing_now
+            and needs_review_fetch(len(existing.get(pid, set())), remote_counts.get(pid))
         ]
         print(f"Reviews: {len(to_fetch)} professors to fetch", flush=True)
 
@@ -973,6 +1080,10 @@ def fetch_reviews_and_queue_rebuilds(
                 for future in as_completed(futures):
                     try:
                         _, fetched = future.result()
+                    except TeacherNotFound:
+                        results["profiles_not_on_rmp"] += 1
+                        print(f"  Not on RMP any more: {futures[future]}", flush=True)
+                        continue
                     except Exception as exc:
                         results["errors"].append(
                             f"Review fetch failed for {futures[future]}: {exc}"
@@ -981,6 +1092,9 @@ def fetch_reviews_and_queue_rebuilds(
                         continue
                     new_reviews.extend(fetched)
             results["professors_fetched"] += len(batch)
+            new_reviews = without_hidden(
+                new_reviews, hidden_ids, lambda review: review.professor_id
+            )
             if not new_reviews:
                 continue
 
@@ -1012,15 +1126,91 @@ def fetch_reviews_and_queue_rebuilds(
                 )
             )
 
+        if full_run:
+            from sqlalchemy import text
+
+            collector = None
+            try:
+                for pid in professor_ids:
+                    remote = remote_counts.get(pid)
+                    stored_ids = existing.get(pid, set())
+                    if type(remote) is not int or remote >= len(stored_ids):
+                        continue
+                    if collector is None:
+                        collector = review_sync_collector()
+                    try:
+                        gone = review_sync.deleted_review_ids(
+                            collector, pid, set(stored_ids)
+                        )
+                    except Exception as exc:
+                        results["errors"].append(
+                            f"Removed-review check failed for {pid}: {exc}"
+                        )
+                        continue
+                    if not gone:
+                        continue
+                    if len(gone) > 5 and len(gone) * 2 > len(stored_ids):
+                        results["errors"].append(
+                            f"Review removal skipped for {pid}: {len(gone)} of "
+                            f"{len(stored_ids)} stored reviews missing on RMP"
+                        )
+                        continue
+                    if not (apply_removals and not dry_run):
+                        print(
+                            f"  would remove {len(gone)} reviews of {pid}",
+                            flush=True,
+                        )
+                        continue
+                    try:
+                        session.execute(
+                            text(
+                                "DELETE FROM reviews WHERE professor_id = :pid "
+                                "AND id = ANY(:ids)"
+                            ),
+                            {"pid": pid, "ids": sorted(gone)},
+                        )
+                        session.commit()
+                    except Exception as exc:
+                        session.rollback()
+                        results["errors"].append(
+                            f"Removing reviews of {pid} failed: {exc}"
+                        )
+                        continue
+                    existing[pid] = set(stored_ids) - set(gone)
+                    results["reviews_removed"] += len(gone)
+                    changed_professor_ids.add(pid)
+                    print(f"  removed {len(gone)} reviews of {pid}", flush=True)
+                    canonical = aliases.get(pid, pid)
+                    queue([(canonical, "reviews removed on RMP", True)])
+            finally:
+                if collector is not None:
+                    try:
+                        collector.session.close()
+                    except Exception:
+                        pass
+
         verb = "would be queued" if dry_run else "queued"
         print(
             f"\nFetch-only complete: {results['professors_checked']} professors checked, "
             f"{results['professors_fetched']} fetched, "
             f"{results['reviews_added']} reviews added, "
             f"{results['professors_queued']} professors {verb} for summary rebuild, "
+            f"{results['profiles_missing']} profiles missing on RMP, "
+            f"{results['profiles_hidden']} hidden, "
+            f"{results['profiles_content_deleted']} content deleted, "
+            f"{results['profiles_restored']} restored, "
+            f"{results['reviews_removed']} reviews removed, "
+            f"{results['profiles_not_on_rmp']} not on RMP when fetched, "
             f"{len(results['errors'])} errors",
             flush=True,
         )
+        # Some errors are only counted above; list them so a failed run says why.
+        if results["errors"]:
+            print("Errors:", flush=True)
+            for message in results["errors"][:50]:
+                print(f"  {message}", flush=True)
+            if len(results["errors"]) > 50:
+                print(f"  ... and {len(results['errors']) - 50} more", flush=True)
         return results
     except Exception as exc:
         print(f"\n[ERROR] Fetch-only failed: {exc}")
@@ -1099,6 +1289,12 @@ def main() -> None:
         "professors for the admin summary worker; no AI is called. Works with --dry-run",
     )
     parser.add_argument(
+        "--apply-removals",
+        action="store_true",
+        help="With --fetch-only: hide professors and delete reviews RMP removed. "
+        "Without it the run only records misses and prints what it would do",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Show model, clustering, and dependency request details",
@@ -1106,6 +1302,8 @@ def main() -> None:
     args = parser.parse_args()
     if not 0 <= args.min_new_review_percent <= 100:
         parser.error("--min-new-review-percent must be between 0 and 100")
+    if args.apply_removals and not args.fetch_only:
+        parser.error("--apply-removals only works with --fetch-only")
 
     configure_console_logging(args.verbose)
 
@@ -1121,6 +1319,7 @@ def main() -> None:
             professor_ids=professor_ids,
             min_new_review_percent=args.min_new_review_percent,
             dry_run=args.dry_run,
+            apply_removals=args.apply_removals,
         )
         if "error" in result or result.get("errors"):
             sys.exit(1)

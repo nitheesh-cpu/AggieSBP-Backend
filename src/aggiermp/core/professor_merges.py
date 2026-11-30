@@ -48,13 +48,38 @@ def chain_problem(
     return None
 
 
+def skip_proposal(
+    alias_id: str,
+    canonical_id: str,
+    existing: Dict[str, Any],
+    confirmed: Dict[str, str],
+) -> bool:
+    """True when proposing alias -> canonical would be noise.
+
+    The planner picks the canonical entry by review count, so when counts
+    change it can name the other entry of a pair that is already stored. That
+    reverse pair would sit in the review queue and could never be confirmed
+    (it would chain), and a rejected pair must not come back flipped either.
+    """
+    if alias_id in existing:
+        return True
+    reverse = existing.get(canonical_id)
+    if reverse is not None and reverse.canonical_id == alias_id:
+        return True
+    return chain_problem(alias_id, canonical_id, confirmed) is not None
+
+
 def propose(db: Any, merges: Iterable[Any]) -> int:
     """Store new merges as 'proposed'. Pairs already stored, with any status,
-    are left alone, so a rejected pair is never proposed again."""
+    in either direction, are left alone, so a rejected pair is never proposed
+    again. Merges that could not be confirmed without chaining are not stored."""
     existing = stored_aliases(db)
+    confirmed = {
+        a: row.canonical_id for a, row in existing.items() if row.status == "confirmed"
+    }
     added = 0
     for merge in merges:
-        if merge.alias_id in existing:
+        if skip_proposal(merge.alias_id, merge.canonical_id, existing, confirmed):
             continue
         db.execute(
             text(

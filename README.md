@@ -5,7 +5,7 @@
 [![sections upsert](https://cronitor.io/badges/YStGRp/production/gWxQMri7OHIMYTz3F7jFmar2hS4.svg)](https://cronitor.io)
 [![sections watcher](https://cronitor.io/badges/FnepfT/production/zqE7gN84msH6qtSME2AqAYzXWVs.svg)](https://cronitor.io)
 
-The API and data pipelines behind [AggieSB+](https://aggieschedulebuilderplus.vercel.app), a course and professor lookup tool for Texas A&M students.
+The API and data pipelines behind [AggieSB+](https://aggiesbp.com), a course and professor lookup tool for Texas A&M students.
 
 **API docs:** https://api-aggiesbp.nitheeshk.com/docs · **Frontend:** [AggieSBP-Frontend](https://github.com/nitheesh-cpu/AggieSBP-Frontend) · **Extension:** [AggieSBP-Extension](https://github.com/nitheesh-cpu/AggieSBP-Extension)
 
@@ -29,6 +29,7 @@ graph TD
     classDef storage fill:#555,stroke:#333,stroke-dasharray: 5 5,color:#fff;
     classDef client fill:#4a90e2,stroke:#333,stroke-width:2px,color:#fff;
     classDef auth fill:#2e7d32,stroke:#333,stroke-width:2px,color:#fff;
+    classDef cdn fill:#f6821f,stroke:#333,stroke-width:2px,color:#000;
     classDef default fill:#333,color:#fff,stroke:#111;
 
     %% -- Entities --
@@ -43,45 +44,52 @@ graph TD
     end
 
     subgraph ClientLayer ["Client Side"]
-        NextJS["Next.js Web App (Vercel)"]
-
         subgraph Extension ["Browser Extension (Chrome / Firefox)"]
             ContentScript["Content Scripts (College Scheduler, Howdy)"]
             Popup["Extension Popup (UI)"]
         end
     end
 
-    subgraph AuthLayer ["Auth (SuperTokens)"]
-        SuperTokens["SuperTokens: sessions, email/password, JWT"]:::auth
-    end
+    Cloudflare["Cloudflare: DNS, CDN cache, Tunnel"]:::cdn
 
-    subgraph ServiceLayer ["Application Layer"]
-        FastAPI["AggieSB+ API (FastAPI/Python)"]
-    end
+    subgraph VM ["Oracle Cloud VM (self-hosted, one ARM box)"]
+        NextJS["Next.js Web App (standalone, systemd)"]
 
-    subgraph WorkerLayer ["Data Pipelines (Scheduled)"]
-        Scrapers["Scraper Workers (TAMU, RMP, GPA)"]
-        Summarizer["Review Summarizer (cited LLM summaries)"]
-        SectionWatcher["Section Watcher: seat-open alerts + Web Push"]
-    end
+        subgraph AuthLayer ["Auth (SuperTokens)"]
+            SuperTokens["SuperTokens: sessions, email/password, JWT"]:::auth
+        end
 
-    subgraph StorageLayer ["Storage Layer"]
-        PostgreSQL[(PostgreSQL Main DB)]:::storage
-        Redis[(Redis: cache + tracked sections)]:::storage
+        subgraph ServiceLayer ["Application Layer"]
+            FastAPI["AggieSB+ API (FastAPI/Python behind nginx)"]
+        end
+
+        subgraph WorkerLayer ["Data Pipelines (Cron on the VM)"]
+            Scrapers["Scraper Workers (TAMU, RMP, GPA)"]
+            Summarizer["Review Summarizer (cited LLM summaries)"]
+            SectionWatcher["Section Watcher: seat-open alerts + Web Push"]
+        end
+
+        subgraph StorageLayer ["Storage Layer"]
+            PostgreSQL[(PostgreSQL Main DB)]:::storage
+            Redis[(Redis: cache + tracked sections)]:::storage
+        end
     end
 
     %% -- Connections --
-    User -->|Interacts with| NextJS
+    User -->|HTTPS| Cloudflare
     User -->|Uses| Popup
     ContentScript -.->|Injects UI into| User
-    ContentScript -->|Howdy course import| NextJS
+    ContentScript -->|Howdy course import| Cloudflare
+
+    Cloudflare -->|Tunnel, cached pages| NextJS
+    Cloudflare -->|Proxied| FastAPI
 
     NextJS <-->|Auth APIs| SuperTokens
     FastAPI <-->|verify_session + recipe| SuperTokens
 
-    NextJS <-->|REST| FastAPI
-    Popup <-->|Fetch Stats| FastAPI
-    ContentScript <-->|Fetch Prof Metrics + Seat Alerts| FastAPI
+    NextJS <-->|REST over localhost| FastAPI
+    Popup <-->|Fetch Stats| Cloudflare
+    ContentScript <-->|Fetch Prof Metrics + Seat Alerts| Cloudflare
 
     FastAPI <-->|SQL Queries| PostgreSQL
     FastAPI <-->|Cache / tracking sets| Redis

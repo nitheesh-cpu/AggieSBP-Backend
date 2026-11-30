@@ -50,6 +50,8 @@ from .routers.admin import router as admin_router
 from .routers.admin_jobs import router as admin_jobs_router
 from .routers.admin_monitoring import router as admin_monitoring_router
 from .routers.admin_cache import router as admin_cache_router
+from .routers.admin_hidden import router as admin_hidden_router
+from .routers.admin_links import router as admin_links_router
 from ..core.config import settings
 from ..core.professor_identity import MATCHING_VERSION as PROFESSOR_MATCHING_VERSION
 from ..core.professor_identity import resolve_professor_id
@@ -449,6 +451,7 @@ _cors_kwargs = dict(
     # Also allow requests from the browser extension (origin = chrome-extension://<id>
     # or moz-extension://<id>). The ID is unpredictable so we use regex.
     # Starlette echoes back the matched origin rather than "*", so credentials work.
+    # Note: overwritten below, so this regex has no effect; see docs/context/gotchas.md G-010.
     allow_origin_regex=r"(chrome-extension|moz-extension)://[a-z0-9]+",
     allow_credentials=True,
     allow_methods=["GET", "PUT", "POST", "DELETE", "OPTIONS", "PATCH", "HEAD"],
@@ -1312,7 +1315,7 @@ async def get_sections_by_term_and_course(
         import re
 
         # Parse course_code (e.g., "CSCE121" -> dept="CSCE", course_num="121")
-        match = re.match(r"^([A-Z]+)(\d+[A-Z]?)$", course_code.upper())
+        match = re.match(r"^([A-Z]+)(\d+[A-Z]?)$", re.sub(r"\s+", "", course_code).upper())
         if not match:
             raise HTTPException(
                 status_code=400,
@@ -1524,7 +1527,7 @@ async def get_course_professors_by_term(
         import re
 
         # Parse course_code (e.g., "CSCE121" -> dept="CSCE", course_num="121")
-        match = re.match(r"^([A-Z]+)(\d+[A-Z]?)$", course_code.upper())
+        match = re.match(r"^([A-Z]+)(\d+[A-Z]?)$", re.sub(r"\s+", "", course_code).upper())
         if not match:
             raise HTTPException(
                 status_code=400,
@@ -1637,6 +1640,8 @@ async def get_course_professors_by_term(
 )
 @limiter.limit("60/minute")
 @cached(ttl=TTL_WEEK, version=PROFESSOR_MATCHING_VERSION)
+# tests/test_campus_matching.py execs this function's source on its own: keep imports
+# inside it and the db.query order fixed. See docs/context/gotchas.md G-003.
 async def get_course_professors_details(
     request: Request,
     term_code: str,
@@ -1657,15 +1662,13 @@ async def get_course_professors_details(
     from aggiermp.database.base import (
         SectionDB,
         SectionInstructorDB,
-        ProfessorDB,
         ProfessorSummaryNewDB,
         GpaDataDB,
         TermDB,
     )
-    from aggiermp.core.name_matching import parse_person_name, professor_name_score
-    from aggiermp.core.professor_identity import (
-        NAME_MATCH_THRESHOLD, choose_profile, load_aliases, load_people, load_profiles,
-    )
+    from aggiermp.core.name_matching import grade_row_matches
+    from aggiermp.core.professor_identity import load_aliases, match_instructor_any_campus
+    from aggiermp.core.instructor_links import load_hidden_ids, load_instructor_links
     from aggiermp.core.campuses import (
         TEXAS_AM_ID, university_id_for_campus, campus_from_term_description,
     )
@@ -1690,7 +1693,7 @@ async def get_course_professors_details(
         )
 
         # Parse course_code (e.g., "CSCE121" -> dept="CSCE", course_num="121")
-        match = re.match(r"^([A-Z]+)(\d+[A-Z]?)$", course_code.upper())
+        match = re.match(r"^([A-Z]+)(\d+[A-Z]?)$", re.sub(r"\s+", "", course_code).upper())
         if not match:
             raise HTTPException(
                 status_code=400,
@@ -1737,6 +1740,13 @@ async def get_course_professors_details(
         # Confirmed duplicate-profile merges: alias id -> canonical id.
         aliases = load_aliases(db)
         merged_ids = set(aliases.values())
+        # Reviewed instructor <-> profile decisions (admin console). Uses
+        # db.execute only, so the db.query sequence is unchanged.
+        instructor_links = load_instructor_links(db)
+        # Hidden profiles (takedowns), loaded once. db.execute only.
+        hidden_ids = load_hidden_ids(db)
+        # Official grades for this course (College Station only), loaded once.
+        course_gpa_rows: Optional[List[Any]] = None
 
         # Build unique instructors and their sections. The PIDM separates
         # different people who share a name.
@@ -1752,56 +1762,31 @@ async def get_course_professors_details(
             if row.section_number not in instructor_sections[identity]:
                 instructor_sections[identity].append(row.section_number)
 
+        # Instructors whose grades the reports may hold (College Station);
+        # a grade row two of them fit belongs to neither.
+        graded_names = [
+            name
+            for name, _, campus_name in instructor_sections
+            if university_id_for_campus(campus_name) == TEXAS_AM_ID
+        ]
+
         # Step 2: Match instructors to professor profiles and get summaries
         result_professors = []
 
         for (instructor_name, pidm, instructor_campus), sections in instructor_sections.items():
             university_id = university_id_for_campus(instructor_campus)
-            parsed_instructor = parse_person_name(instructor_name)
-            first_name = parsed_instructor.given[0] if parsed_instructor.given else ""
-            surname_tokens = list(parsed_instructor.surname)
-            if not surname_tokens:
+            # Shared with pipelines/professors/unmatched_instructors.py.
+            matched = match_instructor_any_campus(
+                db, instructor_name, pidm, university_id, dept,
+                target_course_code, aliases, links=instructor_links,
+            )
+            if not matched.shown:
                 continue
-
-            # Query broad candidate pool, then score in Python for robust matching.
-            surname_filters = [
-                ProfessorDB.last_name.ilike(f"{token[:1]}%")
-                for token in surname_tokens
-                if token
-            ]
-            prof_query = db.query(ProfessorDB)
-            prof_query = prof_query.filter(ProfessorDB.university_id == university_id)
-            if surname_filters:
-                prof_query = prof_query.filter(or_(*surname_filters))
-            if first_name:
-                prof_query = prof_query.filter(
-                    ProfessorDB.first_name.ilike(f"{first_name[:1]}%")
-                )
-            candidates = [
-                candidate
-                for candidate in prof_query.all()
-                if professor_name_score(
-                    instructor_name, f"{candidate.first_name} {candidate.last_name}"
-                )
-                >= NAME_MATCH_THRESHOLD
-            ]
-
-            # A name match is not an identity match: check whose teaching
-            # history each profile's reviews fit (see professor_identity).
-            professor = None
-            if candidates:
-                instructor, namesakes = load_people(db, instructor_name, pidm, dept)
-                chosen = choose_profile(
-                    instructor,
-                    target_course_code,
-                    load_profiles(db, candidates, aliases),
-                    namesakes,
-                )
-                if chosen:
-                    # The canonical row of a merge may not be a name candidate.
-                    professor = next(
-                        (c for c in candidates if c.id == chosen.id), None
-                    ) or db.get(ProfessorDB, chosen.id)
+            professor = matched.professor
+            # A hidden profile counts as "no profile": the instructor stays
+            # listed with grades only.
+            if professor is not None and str(professor.id) in hidden_ids:
+                professor = None
 
             # Merged profiles show the ratings of every merged entry.
             avg_rating = professor.avg_rating if professor else None
@@ -1905,9 +1890,12 @@ async def get_course_professors_details(
                         **structured_overall_fields(overall_summary, structured),
                     }
 
-                # Match individual GPA rows by identity. Last-name-only SQL matching
-                # can merge two instructors who happen to share a surname.
-                canonical_name = f"{professor.first_name} {professor.last_name}"
+            # Match individual GPA rows by identity. Last-name-only SQL matching
+            # can merge two instructors who happen to share a surname. Done
+            # without a profile too: an instructor with no reviews still has
+            # official grades ("TAK H" is Hee Yeon Tak). Only the registrar
+            # name counts: the profile's name may be a nickname or a variant.
+            if university_id == TEXAS_AM_ID and course_gpa_rows is None:
                 course_gpa_rows = (
                     db.query(GpaDataDB)
                     .filter(
@@ -1915,42 +1903,39 @@ async def get_course_professors_details(
                         GpaDataDB.course_number == course_num,
                     )
                     .all()
-                ) if university_id == TEXAS_AM_ID else []
-                matched_gpa_rows = [
-                    row
-                    for row in course_gpa_rows
-                    if max(
-                        professor_name_score(row.professor, instructor_name),
-                        professor_name_score(row.professor, canonical_name),
-                    )
-                    >= 0.82
-                ]
-                total_students = sum(row.total_students or 0 for row in matched_gpa_rows)
+                )
+            matched_gpa_rows = [
+                row
+                for row in (course_gpa_rows if university_id == TEXAS_AM_ID else None) or []
+                if grade_row_matches(row.professor, instructor_name)
+                and sum(grade_row_matches(row.professor, name) for name in graded_names) == 1
+            ]
+            total_students = sum(row.total_students or 0 for row in matched_gpa_rows)
 
-                if total_students > 0:
-                    gpa_students = sum(
-                        row.total_students or 0
-                        for row in matched_gpa_rows
-                        if row.gpa is not None
-                    )
-                    weighted_gpa_points = sum(
-                        (row.gpa or 0) * (row.total_students or 0)
-                        for row in matched_gpa_rows
-                        if row.gpa is not None
-                    )
-                    prof_data["grades"] = {
-                        "avgGpa": round(weighted_gpa_points / gpa_students, 2)
-                        if gpa_students
-                        else None,
-                        "totalStudents": total_students,
-                        "distribution": {
-                            "A": sum(row.grade_a or 0 for row in matched_gpa_rows),
-                            "B": sum(row.grade_b or 0 for row in matched_gpa_rows),
-                            "C": sum(row.grade_c or 0 for row in matched_gpa_rows),
-                            "D": sum(row.grade_d or 0 for row in matched_gpa_rows),
-                            "F": sum(row.grade_f or 0 for row in matched_gpa_rows),
-                        },
-                    }
+            if total_students > 0:
+                gpa_students = sum(
+                    row.total_students or 0
+                    for row in matched_gpa_rows
+                    if row.gpa is not None
+                )
+                weighted_gpa_points = sum(
+                    (row.gpa or 0) * (row.total_students or 0)
+                    for row in matched_gpa_rows
+                    if row.gpa is not None
+                )
+                prof_data["grades"] = {
+                    "avgGpa": round(weighted_gpa_points / gpa_students, 2)
+                    if gpa_students
+                    else None,
+                    "totalStudents": total_students,
+                    "distribution": {
+                        "A": sum(row.grade_a or 0 for row in matched_gpa_rows),
+                        "B": sum(row.grade_b or 0 for row in matched_gpa_rows),
+                        "C": sum(row.grade_c or 0 for row in matched_gpa_rows),
+                        "D": sum(row.grade_d or 0 for row in matched_gpa_rows),
+                        "F": sum(row.grade_f or 0 for row in matched_gpa_rows),
+                    },
+                }
 
             result_professors.append(prof_data)
 
@@ -2724,10 +2709,11 @@ async def get_course_details(
     - `course_id`: Course identifier (format: CSCE121, MATH151, etc.)
     """
     try:
-        # Parse course_id (e.g., "CSCE120" -> dept="CSCE", course_num="120")
+        # Parse course_id (e.g., "CSCE120" -> dept="CSCE", course_num="120").
+        # Law has suffixed numbers ("LAW 7383S").
         import re
 
-        match = re.match(r"^([A-Z]+)(\d+)$", course_id.upper())
+        match = re.match(r"^([A-Z]+)(\d+[A-Z]?)$", re.sub(r"\s+", "", course_id).upper())
         if not match:
             raise HTTPException(
                 status_code=400,
@@ -2736,6 +2722,7 @@ async def get_course_details(
 
         dept, course_num = match.groups()
         dept = current_subject(dept)
+        course_num_int = int(re.match(r"\d+", course_num).group())
 
         # Get course basic info with anex data
         course_query = text("""
@@ -3130,27 +3117,37 @@ async def get_course_details(
                 # No title available, just use the code
                 section_attributes.append(attr.attribute_id)
 
-        # Get related courses (courses in same department with similar numbers)
+        # Get related courses (courses in same department with similar numbers).
+        # Compare leading digits: a plain ::int cast fails on "7383S" and took
+        # every LAW page down with a 500 (G-043).
         related_query = text("""
-            SELECT 
-                c.code as code,
-                c.name as name,
-                CASE 
-                    WHEN ABS(c.course_number::int - :course_num_int) <= 10 THEN 95
-                    WHEN ABS(c.course_number::int - :course_num_int) <= 50 THEN 78
+            WITH numbered AS (
+                SELECT
+                    c.code,
+                    c.name,
+                    substring(c.course_number from '^[0-9]+')::int AS num
+                FROM courses c
+                WHERE c.subject_id = :dept
+                  AND c.course_number != :course_num
+            )
+            SELECT
+                code,
+                name,
+                CASE
+                    WHEN ABS(num - :course_num_int) <= 10 THEN 95
+                    WHEN ABS(num - :course_num_int) <= 50 THEN 78
                     ELSE 72
                 END as similarity
-            FROM courses c
-            WHERE c.subject_id = :dept 
-              AND c.course_number != :course_num
-              AND ABS(c.course_number::int - :course_num_int) <= 100
-            ORDER BY similarity DESC, c.course_number::int
+            FROM numbered
+            WHERE num IS NOT NULL
+              AND ABS(num - :course_num_int) <= 100
+            ORDER BY similarity DESC, num, code
             LIMIT 3
         """)
 
         related_result = db.execute(
             related_query,
-            {"dept": dept, "course_num": course_num, "course_num_int": int(course_num)},
+            {"dept": dept, "course_num": course_num, "course_num_int": course_num_int},
         )
         related_courses = []
         for rel in related_result:
@@ -3342,7 +3339,7 @@ async def get_course_professors(
         # Parse course_id (e.g., "CSCE120" -> dept="CSCE", course_num="120")
         import re
 
-        match = re.match(r"^([A-Z]+)(\d+)$", course_id.upper())
+        match = re.match(r"^([A-Z]+)(\d+[A-Z]?)$", re.sub(r"\s+", "", course_id).upper())
         if not match:
             raise HTTPException(
                 status_code=400,
@@ -3792,7 +3789,7 @@ async def get_course_professor_reviews(
         # Parse course_id (e.g., "CSCE120" -> dept="CSCE", course_num="120")
         import re
 
-        match = re.match(r"^([A-Z]+)(\d+)$", course_id.upper())
+        match = re.match(r"^([A-Z]+)(\d+[A-Z]?)$", re.sub(r"\s+", "", course_id).upper())
         if not match:
             raise HTTPException(
                 status_code=400,
@@ -4118,7 +4115,7 @@ async def compare_courses(
             # Parse course_id (e.g., "CSCE120" -> dept="CSCE", course_num="120")
             import re
 
-            match = re.match(r"^([A-Z]+)(\d+)$", course_id.upper())
+            match = re.match(r"^([A-Z]+)(\d+[A-Z]?)$", re.sub(r"\s+", "", course_id).upper())
             if not match:
                 # Skip invalid course IDs rather than failing the entire request
                 continue
@@ -5749,6 +5746,81 @@ async def search_professors(
 
 
 @app.get(
+    "/instructors/search",
+    summary="/instructors/search",
+    description=(
+        "Instructors teaching in recent terms whose name matches, including "
+        "those with no review profile, with their courses and official grades. "
+        "Used when a professor search finds no profile."
+    ),
+)
+@limiter.limit("60/minute")
+@cached(ttl=TTL_LONG)
+async def search_instructors(
+    request: Request,
+    name: str = Query(..., min_length=2, max_length=80),
+    limit: int = Query(8, ge=1, le=20),
+    db: Session = Depends(get_db_session),
+) -> Dict[str, Any]:
+    from sqlalchemy import bindparam
+    from ..core.instructor_search import (
+        attach_grades, group_instructors, instructor_name_condition, to_json,
+    )
+
+    try:
+        condition, params = instructor_name_condition(name)
+        # The latest semester of every campus (term codes end in the campus).
+        rows = db.execute(
+            text(f"""
+                WITH recent AS (
+                    SELECT DISTINCT term_code FROM section_instructors
+                    ORDER BY term_code DESC LIMIT 6
+                )
+                SELECT si.instructor_name, si.instructor_pidm, si.term_code,
+                       s.dept, s.course_number, s.campus,
+                       COALESCE(c.name, s.course_title) AS course_title
+                FROM section_instructors si
+                JOIN sections s ON s.id = si.section_id
+                LEFT JOIN courses c
+                  ON c.subject_id = s.dept AND c.course_number = s.course_number
+                WHERE si.term_code IN (SELECT term_code FROM recent)
+                  AND {condition}
+                LIMIT 500
+            """),
+            params,
+        ).fetchall()
+        instructors = group_instructors(rows, name, limit)
+        codes = sorted({code for person in instructors for code in person.courses})
+        if codes:
+            gpa_rows = db.execute(
+                text("""
+                    SELECT professor, dept, course_number, gpa, total_students,
+                           grade_a, grade_b, grade_c, grade_d, grade_f
+                    FROM gpa_data WHERE dept || course_number IN :codes
+                """).bindparams(bindparam("codes", expanding=True)),
+                {"codes": codes},
+            ).fetchall()
+            attach_grades(instructors, gpa_rows)
+        term_codes = sorted({person.term_code for person in instructors if person.term_code})
+        term_names = {}
+        if term_codes:
+            term_names = {
+                row.term_code: row.term_desc
+                for row in db.execute(
+                    text("SELECT term_code, term_desc FROM terms WHERE term_code IN :codes")
+                    .bindparams(bindparam("codes", expanding=True)),
+                    {"codes": term_codes},
+                ).fetchall()
+            }
+        return {"instructors": [to_json(person, term_names) for person in instructors]}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error in search_instructors: {str(e)}")
+        raise _db_error(e)
+
+
+@app.get(
     "/professors/compare",
     responses={
         200: {
@@ -6325,3 +6397,5 @@ app.include_router(admin_router)
 app.include_router(admin_jobs_router)
 app.include_router(admin_monitoring_router)
 app.include_router(admin_cache_router)
+app.include_router(admin_hidden_router)
+app.include_router(admin_links_router)
