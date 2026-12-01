@@ -46,7 +46,7 @@ Don't undo these. Each links to the detailed entry (D = `docs/context/decisions.
 13. Planner `_save` inserts before `SELECT ... FOR UPDATE`. (G-029)
 14. TAMU AI: one request per professor; check the error body before the HTTP status (`budget_exceeded` arrives as 200); never save a fallback summary. (D-001, D-004, G-024)
 15. The API returns `null` for missing ratings/GPAs, never 3.0. (D-009)
-16. Course search compacts codes ("ACCT327", "327 acct"); codes are stored with a space. Full subject names resolve only when one subject fits ("nutrition 300"). (D-011, D-051, G-035)
+16. Course search compacts codes ("ACCT327", "327 acct"); codes are stored with a space. Full subject names resolve to at most 3 subjects ("nutrition 300", "aerospace 201"). (D-011, D-051, G-035)
 17. The GPA scraper is slow on purpose (anex.us IP-blocks). Don't add concurrency. (D-041, G-022)
 18. `test_campus_matching.py` execs `get_course_professors_details` from source: imports stay inside it, query order stays fixed. (G-003)
 19. Don't query `DepartmentDB` through the ORM (`short_name` doesn't exist in the table). (G-012)

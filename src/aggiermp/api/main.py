@@ -57,7 +57,7 @@ from ..core.professor_identity import MATCHING_VERSION as PROFESSOR_MATCHING_VER
 from ..core.professor_identity import resolve_professor_id
 from ..core.admin_auth import require_admin_key
 from ..core.name_search import professor_name_condition
-from ..core.subject_names import parse_subject_name_query, subject_name_search_key
+from ..core.subject_names import parse_subject_name_query, subject_name_search_keys
 from ..core.subjects import course_search_key, current_subject
 from supertokens_python import init, InputAppInfo, SupertokensConfig, get_all_cors_headers
 from supertokens_python.recipe import (
@@ -2574,15 +2574,18 @@ async def get_courses(
             search_conditions = ["c.code ILIKE :search", "c.name ILIKE :search"]
             params["search"] = f"%{search.strip()}%"
             code_key = course_search_key(search)
-            # "nutrition 300" -> "NUTR300" (core/subject_names.py). Titles are
-            # only needed when the search looks like "<words> <number>".
+            code_keys = [code_key] if code_key else []
+            # "nutrition 300" -> NUTR300, "aerospace 201" -> AERO201 and
+            # AERS201 (core/subject_names.py). Titles are only needed when the
+            # search looks like "<words> <number>".
             if parse_subject_name_query(search):
-                code_key = (
-                    subject_name_search_key(search, _subject_titles(db)) or code_key
+                code_keys = (
+                    subject_name_search_keys(search, _subject_titles(db)) or code_keys
                 )
-            if code_key:
-                search_conditions.append("REPLACE(c.code, ' ', '') ILIKE :code_key")
-                params["code_key"] = f"%{code_key}%"
+            for i, key in enumerate(code_keys):
+                param = "code_key" if i == 0 else f"code_key_{i}"
+                search_conditions.append(f"REPLACE(c.code, ' ', '') ILIKE :{param}")
+                params[param] = f"%{key}%"
             # A pasted CRN finds its course. CRNs are reused across years,
             # so only look in recent terms (a few semesters, every campus).
             if re.fullmatch(r"\d{5}", search.strip()):

@@ -4,8 +4,8 @@ import unittest
 
 from aggiermp.core.subject_names import (
     parse_subject_name_query,
-    resolve_subject_name,
-    subject_name_search_key,
+    resolve_subject_names,
+    subject_name_search_keys,
 )
 
 # A slice of the real departments table (id -> title), abbreviations included.
@@ -39,17 +39,25 @@ TITLES = {
     "PBSI": "Psyc & Brain Sciences",
     "PETE": "Petroleum Engineering",
     "POLS": "Political Science",
+    "PHEB": "Public Hlth Epide Biost",
+    "PHEO": "Public Hlth Enviro Occu",
     "PHLT": "Public Health",
     "PHPM": "Public Hlth Pol & Mgmt",
+    "PSAA": "Public Service & Admin",
     "VLCS": "Vet Large Animal Clin Sc",
     "WGST": "Women's & Gender Studies",
     "EMPT": None,
 }
 
 
-class SubjectNameSearchKeyTest(unittest.TestCase):
+class SubjectNameSearchKeysTest(unittest.TestCase):
+    def keys(self, raw):
+        return subject_name_search_keys(raw, TITLES)
+
     def key(self, raw):
-        return subject_name_search_key(raw, TITLES)
+        keys = self.keys(raw)
+        self.assertLessEqual(len(keys), 1, keys)
+        return keys[0] if keys else None
 
     def test_full_subject_names(self):
         self.assertEqual(self.key("nutrition 300"), "NUTR300")
@@ -85,27 +93,29 @@ class SubjectNameSearchKeyTest(unittest.TestCase):
         # "Engineering" is also the start of "Engineering Technology".
         self.assertEqual(self.key("engineering 102"), "ENGR102")
 
-    def test_ambiguous_names_do_not_guess(self):
-        for raw in [
-            "aerospace 201",  # AERO and AERS
-            "agricultural 105",  # AGEC and AGSC
-            "public 101",  # PHLT and PHPM
-            "marine engr technology 101",  # two codes share this title
-            "engin 102",  # ENGR and ENTC
-            "geo 101",  # too short, and five subjects
-        ]:
+    def test_names_that_fit_a_few_subjects_search_all_of_them(self):
+        cases = {
+            "aerospace 201": ["AERO201", "AERS201"],
+            "agricultural 105": ["AGEC105", "AGSC105"],
+            "marine engr technology 101": ["MARE101", "MARR101"],  # shared title
+            # A title abbreviation elsewhere counts as a fit too.
+            "animal 303": ["ANSC303", "VLCS303"],  # Vet Large Animal Clin Sc
+            "industrial 230": ["IDIS230", "ISEN230"],  # Indust & Systems Engr
+            "mechanical 212": ["MEEN212", "MMET212"],  # Mfg & Mech Engr Tech
+            "computer 121": ["CSCE121", "ECEN121"],  # Electrical & Comp Engr
+        }
+        for raw, expected in cases.items():
             with self.subTest(raw=raw):
-                self.assertIsNone(self.key(raw))
+                self.assertEqual(self.keys(raw), expected)
 
-    def test_abbreviated_competitors_block_partial_names(self):
+    def test_names_that_fit_too_many_subjects_do_not_match(self):
         for raw in [
-            "animal 303",  # Animal Science, but also Vet Large Animal Clin Sc
-            "industrial 101",  # Industrial Distribution, but also Indust & Systems Engr
-            "mechanical 212",  # Mechanical Engineering, but also Mfg & Mech Engr Tech
-            "computer 121",  # Computer Sci & Engr, but also Electrical & Comp Engr
+            "public 101",  # five Public ... subjects
+            "engin 102",  # Engineering, Engineering Technology, Aerospace Engineering, ...
+            "geo 101",  # too short to be a partial name
         ]:
             with self.subTest(raw=raw):
-                self.assertIsNone(self.key(raw))
+                self.assertEqual(self.keys(raw), [])
 
     def test_unknown_names_do_not_match(self):
         for raw in ["organic chemistry 1", "underwater basket weaving 101", "zzzz 101"]:
@@ -135,7 +145,7 @@ class ParseSubjectNameQueryTest(unittest.TestCase):
         self.assertIsNone(parse_subject_name_query("calculus"))
 
     def test_resolve_ignores_real_codes(self):
-        self.assertIsNone(resolve_subject_name(("gene",), TITLES))
+        self.assertEqual(resolve_subject_names(("gene",), TITLES), [])
 
 
 if __name__ == "__main__":

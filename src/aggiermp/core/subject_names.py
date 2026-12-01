@@ -6,8 +6,9 @@ Kept apart from ``core/subjects.py`` on purpose: any byte change there resets
 Subject titles come from the ``departments`` table (``id``, ``title``), e.g.
 ``NUTR`` -> ``"Nutrition"``. Many titles are registrar abbreviations
 ("Computer Sci & Engr"), so a short hand-kept list covers the common full
-names those miss. A name only resolves when it points at exactly one
-subject; anything ambiguous gives ``None`` and the search behaves as before.
+names those miss. A name that fits a few subjects searches all of them
+("aerospace 201" finds AERO 201 and AERS 201); one that fits more than
+``MAX_SUBJECTS`` resolves to nothing and the search behaves as before.
 """
 
 from __future__ import annotations
@@ -42,11 +43,16 @@ SUBJECT_NAME_ALIASES: dict[str, str] = {
     "theater": "THEA",
 }
 
+# A name that fits more subjects than this is too broad to search
+# ("public 101", "marine 101"); it resolves to nothing.
+MAX_SUBJECTS = 3
+
 # A partial name ("animal" for Animal Science) needs at least this many
-# letters, so "geo" or "bio" never guess between several subjects.
+# letters, so "geo" or "bio" never spread across many subjects.
 _MIN_PARTIAL_LENGTH = 4
 
 _TOKEN = re.compile(r"[a-z]+|\d+")
+_FILLER = {"and", "of", "the"}
 
 
 def _words(text: str | None) -> list[str]:
@@ -79,45 +85,49 @@ def parse_subject_name_query(raw: str | None) -> tuple[tuple[str, ...], str] | N
     return tuple(name), number
 
 
-def resolve_subject_name(
+def resolve_subject_names(
     name: tuple[str, ...], subject_titles: Mapping[str, str | None]
-) -> str | None:
-    """Map a subject name to its code, or ``None`` unless exactly one fits.
+) -> list[str]:
+    """Map a subject name to the subject codes it fits (sorted, at most ``MAX_SUBJECTS``).
 
-    Tries, in order: the exact registrar title ("geology"), the hand-kept full
-    names ("computer science"), then a partial name that starts exactly one
-    title ("animal" -> Animal Science, "mechanical" -> Mechanical
-    Engineering). The last word of a partial name may itself be cut short.
+    Tries, in order: the exact registrar title ("geology"; two subjects can
+    share one), the hand-kept full names ("computer science"), then a partial
+    name. A partial name must start at least one title ("food" -> Food
+    Science & Tech; the last word may be cut short), and it also brings in
+    every title it loosely fits, abbreviations included: "industrial" starts
+    "Industrial Distribution" and fits ISEN "Indust & Systems Engr", so both
+    are searched. Too many fits, or none, gives ``[]``.
     """
     subjects = {code.upper(): _words(title) for code, title in subject_titles.items()}
     if "".join(name).upper() in subjects:
-        return None  # a real code; the normal code search handles it
+        return []  # a real code; the normal code search handles it
     query = list(name)
 
     exact = {code for code, title in subjects.items() if title == query}
     if exact:
-        return exact.pop() if len(exact) == 1 else None
+        return _bounded(exact)
 
     alias = SUBJECT_NAME_ALIASES.get(" ".join(query))
     if alias:
-        return alias if alias in subjects else None
+        return [alias] if alias in subjects else []
 
     if len("".join(query)) < _MIN_PARTIAL_LENGTH:
-        return None
-    partial = {
+        return []
+    starts = {
         code
         for code, title in subjects.items()
         if len(title) >= len(query)
         and title[: len(query) - 1] == query[:-1]
         and title[len(query) - 1].startswith(query[-1])
     }
-    if len(partial) != 1:
-        return None
-    # Titles are often abbreviated, so a competitor can hide anywhere in
-    # another title: "industrial" starts only "Industrial Distribution" but
-    # also fits ISEN "Indust & Systems Engr". Any such second fit -> no match.
+    if not starts:
+        return []
     loose = {code for code, title in subjects.items() if _loosely_contains(title, query)}
-    return partial.pop() if loose == partial else None
+    return _bounded(starts | loose)
+
+
+def _bounded(codes: set[str]) -> list[str]:
+    return sorted(codes) if len(codes) <= MAX_SUBJECTS else []
 
 
 def _loosely_contains(title: list[str], query: list[str]) -> bool:
@@ -131,16 +141,13 @@ def _loosely_contains(title: list[str], query: list[str]) -> bool:
     )
 
 
-_FILLER = {"and", "of", "the"}
-
-
-def subject_name_search_key(
+def subject_name_search_keys(
     raw: str | None, subject_titles: Mapping[str, str | None]
-) -> str | None:
-    """``"nutrition 300"`` -> ``"NUTR300"``; ``None`` when the name does not resolve."""
+) -> list[str]:
+    """``"nutrition 300"`` -> ``["NUTR300"]``; ``[]`` when the name does not resolve."""
     parsed = parse_subject_name_query(raw)
     if not parsed:
-        return None
+        return []
     name, number = parsed
-    subject = resolve_subject_name(name, subject_titles)
-    return current_subject(subject) + number if subject else None
+    subjects = {current_subject(code) for code in resolve_subject_names(name, subject_titles)}
+    return [subject + number for subject in sorted(subjects)]
