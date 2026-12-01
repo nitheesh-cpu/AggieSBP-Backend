@@ -57,6 +57,7 @@ from ..core.professor_identity import MATCHING_VERSION as PROFESSOR_MATCHING_VER
 from ..core.professor_identity import resolve_professor_id
 from ..core.admin_auth import require_admin_key
 from ..core.name_search import professor_name_condition
+from ..core.subject_names import parse_subject_name_query, subject_name_search_key
 from ..core.subjects import course_search_key, current_subject
 from supertokens_python import init, InputAppInfo, SupertokensConfig, get_all_cors_headers
 from supertokens_python.recipe import (
@@ -2372,6 +2373,24 @@ async def get_departments(
         raise _db_error(e)
 
 
+# Subject titles for "<subject name> <number>" course searches. They change
+# about once a year, so each worker keeps them for a few hours.
+_SUBJECT_TITLES_TTL = 6 * 60 * 60
+_subject_titles_cache: Tuple[float, Dict[str, Optional[str]]] = (0.0, {})
+
+
+def _subject_titles(db: Session) -> Dict[str, Optional[str]]:
+    global _subject_titles_cache
+    loaded_at, titles = _subject_titles_cache
+    if not titles or time.monotonic() - loaded_at > _SUBJECT_TITLES_TTL:
+        titles = {
+            row.id: row.title
+            for row in db.execute(text("SELECT id, title FROM departments"))
+        }
+        _subject_titles_cache = (time.monotonic(), titles)
+    return titles
+
+
 @app.get(
     "/courses",
     responses={
@@ -2555,6 +2574,12 @@ async def get_courses(
             search_conditions = ["c.code ILIKE :search", "c.name ILIKE :search"]
             params["search"] = f"%{search.strip()}%"
             code_key = course_search_key(search)
+            # "nutrition 300" -> "NUTR300" (core/subject_names.py). Titles are
+            # only needed when the search looks like "<words> <number>".
+            if parse_subject_name_query(search):
+                code_key = (
+                    subject_name_search_key(search, _subject_titles(db)) or code_key
+                )
             if code_key:
                 search_conditions.append("REPLACE(c.code, ' ', '') ILIKE :code_key")
                 params["code_key"] = f"%{code_key}%"

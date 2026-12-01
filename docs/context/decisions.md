@@ -1,6 +1,6 @@
 # Backend decision log
 
-Format: decision, why, what was rejected, where, status. Dates are when the decision was made (from session history). Entries are grouped by area, so ids are not always in order; new entries take the next free number (D-048 next). Gotchas and fixed bugs are in `gotchas.md`; unfinished things are in `open-items.md`.
+Format: decision, why, what was rejected, where, status. Dates are when the decision was made (from session history). Entries are grouped by area, so ids are not always in order; new entries take the next free number (D-052 next). Gotchas and fixed bugs are in `gotchas.md`; unfinished things are in `open-items.md`.
 
 Ops facts that matter for deploys (branches, migrations, cron) are in `AGENTS.md` and `docs/admin-setup.md`. No secrets, hosts or IPs go in this file.
 
@@ -51,6 +51,9 @@ Ops facts that matter for deploys (branches, migrations, cron) are in `AGENTS.md
 
 ### D-014: `GET /instructors/search` lists registrar instructors with no RMP profile  (2026-11-18)
 **Decision:** `core/instructor_search.py` lists instructors teaching in recent terms, with courses and official GPA, even without a profile. The course details endpoint also attaches official grades when no profile matched. **Why:** about half of zero-result professor searches were such people. **Where:** `core/instructor_search.py`, `api/main.py`. **Status:** active.
+
+### D-051: Course search resolves full subject names before a number, only when one subject fits  (2026-11-30)
+**Decision:** `core/subject_names.py::subject_name_search_key()` turns "nutrition 300", "300 geology" or "computer science 121" into the code key (`NUTR300`) that D-011's code match already uses. Titles come from `SELECT id, title FROM departments`, kept per worker for 6 hours (`api/main.py::_subject_titles`), read only when the search is "<words> <number>" and the words are not a known shorthand. Order: exact registrar title, then a short hand-kept list for titles the registrar abbreviates (`SUBJECT_NAME_ALIASES`: "Computer Sci & Engr" is CSCE), then a partial name that starts exactly one title ("food 201" is FSTC). A partial is dropped when the words also loosely fit another title, abbreviations included ("industrial" also fits ISEN "Indust & Systems Engr", "animal" also fits "Vet Large Animal Clin Sc"). A real subject code is never treated as a name. **Why:** "nutrition 300", "geology 101" and "genetics 603" were top Umami search misses for about three weeks, while "gene 603" worked. **Rejected:** adding names to `SUBJECT_ALIASES` in `core/subjects.py` (any byte change there restarts the professor cache cold, D-017); matching a name with no number (a bare word stays a title search, as with "calc"); guessing between subjects with the same prefix ("aerospace" is AERO and AERS, so no match). **Where:** `core/subject_names.py`, `api/main.py` (`get_courses`). **Status:** active. Tests: `tests/test_subject_names.py`.
 
 ## Professor identity (RMP profile to registrar instructor)
 
