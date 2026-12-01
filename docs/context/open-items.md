@@ -7,7 +7,7 @@ Known issues, deferred ideas and unverified claims. Each item has the date it wa
 ## Deploy and environment
 
 ### O-001: `develop` is ahead of `main` (2026-11-10, re-checked 2026-11-20)
-The VM deploys from `develop`; GitHub's default branch is `main`. Local refs show `origin/main` 19 commits behind `origin/develop`, so the README and features on GitHub's front page are stale. Merge when the owner asks. **Status:** open.
+The VM deploys from `develop`; GitHub's default branch is `main`. Local refs show `origin/main` 19 commits behind `origin/develop`, so the README and features on GitHub's front page are stale. Merge when the owner asks. **Status:** superseded by parent D-027 (one `main` branch, no more merges); close once the VM has switched to `main`.
 
 ### O-011: VM Python 3.13 vs the torch pin (2026-11-17)
 `requirements.txt` pins `torch==2.5.1` for aarch64, which has no cp313 wheel, and the VM venv is Python 3.13. The owner said "ok fixed, ignore that" without saying how. Find out what the VM has and reconcile `requirements.txt`. **Status:** unverified.
